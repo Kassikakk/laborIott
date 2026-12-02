@@ -1,8 +1,14 @@
 from laborIott.instruments.instrument import Instrument
 from ctypes import create_string_buffer
+from math import isfinite
+from time import monotonic, sleep
 
 
 class Newport1830(Instrument):
+	READ_DONE = 0x80
+	POWER_POLL_INTERVAL = 0.010
+	POWER_READY_TIMEOUT = 0.300
+
 
 	def __init__(self, adapter, **kwargs):
 		
@@ -41,18 +47,52 @@ class Newport1830(Instrument):
 		self.interact("newp_usb_uninit_system()")
 		
 		
+	def _query_ascii(self, command):
+		wire = command + b"\n"
+		sent = self.interact(
+			f"newp_usb_send_ascii({self.devID}, c_char_p({wire!r}), c_ulong({len(wire)}))"
+		)
+		if not sent or sent[0] < 0:
+			return b""
+
+		reply = self.interact(
+			f"newp_usb_get_ascii({self.devID}, byref(c_char*{self.buflen}), "
+			f"{self.buflen}, byref(c_ulong))"
+		)
+		if not reply or reply[0] < 0:
+			return b""
+		_, buffer, length = reply
+		if not 0 < length <= self.buflen:
+			return b""
+		return b"".join(buffer[:length]).rstrip(b"\x00").strip()
+
 	@property
 	def power(self):
-		if self.devID is not None:
-			self.interact("newp_usb_send_ascii(%d, c_char_p(b'D?'), c_ulong(2))" % self.devID)
-			pwr = self.interact(f"newp_usb_get_ascii({self.devID}, byref(c_char*{self.buflen}), {self.buflen}, byref(c_ulong))", [0,[b"0\n"]])[1]
-			pwr = b"".join(pwr)
+		if not self.connected or self.devID is None:
+			return 0
+
+		deadline = monotonic() + self.POWER_READY_TIMEOUT
+		while monotonic() < deadline:
 			try:
-				return float(pwr[:pwr.find(b'\n')]) #uW
+				status = int(self._query_ascii(b"Q?"))
 			except ValueError:
 				return 0
-		else:
-			return 0
+			if not 0 <= status <= 255:
+				return 0
+
+			remaining = deadline - monotonic()
+			if remaining <= 0:
+				break
+			if status & self.READ_DONE:
+				# D? returns the latest acquisition and clears Read Done.
+				try:
+					reading = float(self._query_ascii(b"D?"))
+				except ValueError:
+					return 0
+				return reading if isfinite(reading) else 0
+
+			sleep(min(self.POWER_POLL_INTERVAL, remaining))
+		return 0
 	
 	@property
 	def wl(self):

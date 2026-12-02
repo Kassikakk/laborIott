@@ -22,6 +22,8 @@ class Newport1830_VI(Powerm_VI):
 
 	'''
 
+	use_power_worker = True
+
 	def __init__(self):
 		
 		#NB about the timeout

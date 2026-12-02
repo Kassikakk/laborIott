@@ -1,12 +1,16 @@
-import sys, os
-from PyQt5 import QtCore, QtGui, QtWidgets, uic
+import logging
+import os
+from functools import partial
+from queue import Empty, Queue
+from threading import Event, Lock, Thread
+
+import numpy as np
+from PyQt5.QtCore import QCoreApplication
 
 
 from .VInst import VInst
 
-import numpy as np
-from threading import Event
-from queue import Queue
+logger = logging.getLogger(__name__)
 
 
 def localPath(filename):
@@ -16,13 +20,7 @@ def localPath(filename):
 
 class Powerm_VI(VInst):
 
-	'''
-	Let's try the timer version first until I remember what was the reasoning behind using the thread
-	Well, I think it was because sometimes it took a long time to return data for the Newport842
-	Though it is not clear why and what to do about it. Normally the timeout was 0.3s, however one might 
-	wanna try with 0.1s as well.
-
-	'''
+	use_power_worker = False
 
 	def __init__(self, refname, instrument, adapter):
 
@@ -32,12 +30,18 @@ class Powerm_VI(VInst):
 
 		self.ydata = []
 		self.collecting = False
-		self.acquiring = False
 		self.dataQ = Queue()
+		self._data_lock = Lock()
+		self._series_version = 0
+		self._latest_power = None
+		self._settings = None
+		self._displayed_settings = None
+		self._displayed_series = None
+		self._closing = False
 
-		#initialize some fields
-		self.pwrWlEdit.setText("{:.1f}".format(self.instrum.wl))
-		self.attnChk.setChecked(self.instrum.attenuator)
+		if not self.use_power_worker:
+			self.pwrWlEdit.setText("{:.1f}".format(self.instrum.wl))
+			self.attnChk.setChecked(self.instrum.attenuator)
 				
 		#external stuff
 		self.dsbl += [self.pwrWlButt, self.startButt, self.resetButt, self.attnChk]
@@ -49,24 +53,140 @@ class Powerm_VI(VInst):
 		self.attnChk.toggled.connect(self.attnChange)
 		self.aScaleChk.clicked.connect(self.aScaleChange)
 
+		if self.use_power_worker:
+			self._worker_name = f"{refname} acquisition"
+			self._stop_worker = Event()
+			QCoreApplication.instance().aboutToQuit.connect(self._stop_worker.set)
+			self._start_worker()
+
+	def _start_worker(self):
+		self._closing = False
+		self._commands = Queue()
+		self._stop_worker.clear()
+		with self._data_lock:
+			self._latest_power = None
+			self._settings = None
+		self._worker = Thread(target=self._run_worker, name=self._worker_name)
+		self._worker.start()
+
+	def connectInstr(self, refname, instrument, adapter):
+		if self.use_power_worker:
+			self._connection = (instrument, self.getZMQAdapter(refname) or adapter)
+		else:
+			super().connectInstr(refname, instrument, adapter)
+
+	def _read_settings(self):
+		meter = self.instrum
+		settings = None
+		try:
+			if meter.connected:
+				settings = (meter.wl, meter.attenuator, meter.scale)
+		except Exception:
+			logger.exception("Power meter settings read failed")
+		with self._data_lock:
+			self._settings = settings
+
+	def _run_worker(self):
+		try:
+			instrument, adapter = self._connection
+			self.instrum = instrument(adapter)
+			self._read_settings()
+			while not self._stop_worker.is_set():
+				try:
+					command = self._commands.get_nowait()
+				except Empty:
+					self._acquire()
+				else:
+					try:
+						command()
+						self._read_settings()
+					except Exception:
+						logger.exception("Power meter command failed")
+		except Exception:
+			logger.exception("Power meter worker stopped unexpectedly")
+		finally:
+			if self.instrum is not None and self.instrum.connected:
+				self.instrum.disconnect()
+
+	def _acquire(self):
+		with self._data_lock:
+			if not self._commands.empty() or self._stop_worker.is_set():
+				return
+			version = self._series_version
+		try:
+			value = self.instrum.power if self.instrum.connected else None
+		except Exception:
+			logger.exception("Power meter read failed")
+			value = None
+		with self._data_lock:
+			self._latest_power = value * 1e6 if type(value) is float else None
+			if (self._latest_power is not None and self.collecting
+					and version == self._series_version and not self._stop_worker.is_set()):
+				self.ydata.append(self._latest_power)
+		if type(value) is not float:
+			self._stop_worker.wait(0.05)
+
+	def _queue_command(self, command):
+		if not self._closing:
+			self._commands.put(command)
+
+	def _set_meter_attribute(self, name, value):
+		setattr(self.instrum, name, value)
+
+	def _set_meter_connection(self, connect):
+		with self._data_lock:
+			self._latest_power = None
+			self._settings = None
+		if connect:
+			self.instrum.connect()
+		else:
+			self.instrum.disconnect()
+
+	def onReconnect(self):
+		if self.use_power_worker:
+			self._queue_command(partial(self._set_meter_connection, self.connButt.isChecked()))
+		else:
+			super().onReconnect()
 
 	def onTimer(self):
-		super().onTimer()
-		if self.acquiring: #well in fact, this is just for checking
-			print("collision")
+		if self.use_power_worker:
+			if self._closing:
+				if not self._worker.is_alive():
+					self.close()
+				return
+			if self.instrum is not None:
+				super().onTimer()
+			with self._data_lock:
+				power, settings = self._latest_power, self._settings
+				series = (self._series_version, len(self.ydata))
+				samples = self.ydata.copy() if series != self._displayed_series else None
+			self.pwrLabel.setText("{:.2f} uW".format(power) if power is not None else "—")
+			if settings is not self._displayed_settings:
+				self._displayed_settings = settings
+				if settings is not None:
+					wavelength, attenuator, _ = settings
+					self.pwrWlEdit.setText("{:.1f}".format(wavelength))
+					blocked = self.attnChk.blockSignals(True)
+					self.attnChk.setChecked(bool(attenuator))
+					self.attnChk.blockSignals(blocked)
+			if samples is not None:
+				self._display_statistics(samples)
+				self._displayed_series = series
 			return
-		self.acquiring = True
+
+		super().onTimer()
 		value = self.instrum.power
 		if type(value) is float:
 			valuW = value*1e6 #measure in uW
 			self.pwrLabel.setText("{:.2f} uW".format(valuW))
 			if self.collecting:
-				self.ydata.append(valuW) #collect power while acquiring
-				#update mean and stdev vals
-				self.NLabel.setText("{}".format(len(self.ydata)))
-				self.meanLabel.setText("{}".format(np.mean(self.ydata))) #mida siia?
-				self.stdevLabel.setText('%s' % float('%.2g' % np.std(self.ydata)))
-		self.acquiring = False
+				self.ydata.append(valuW)
+				self._display_statistics(self.ydata)
+
+	def _display_statistics(self, samples):
+		self.NLabel.setText(str(len(samples)))
+		self.meanLabel.setText(str(np.mean(samples)) if samples else "0")
+		self.stdevLabel.setText(str(float('%.2g' % np.std(samples))) if samples else "0")
 
 	def setPwrWL(self, value):
 		#try to convert to float
@@ -75,48 +195,95 @@ class Powerm_VI(VInst):
 		except ValueError:
 			print("not floatable")
 			return 
-		self.instrum.wl = newWL
-		self.pwrWlEdit.setText("{:.1f}".format(self.instrum.wl))
+		if self.use_power_worker:
+			self._queue_command(partial(self._set_meter_attribute, 'wl', newWL))
+		else:
+			self.instrum.wl = newWL
+			self.pwrWlEdit.setText("{:.1f}".format(self.instrum.wl))
 
 		
 	def attnChange(self):
-		self.instrum.attenuator = self.attnChk.isChecked()
+		value = self.attnChk.isChecked()
+		if self.use_power_worker:
+			self._queue_command(partial(self._set_meter_attribute, 'attenuator', value))
+		else:
+			self.instrum.attenuator = value
 
 		
 	def aScaleChange(self):
-		self.instrum.scale = 'Auto' 
+		if self.use_power_worker:
+			self._queue_command(partial(self._set_meter_attribute, 'scale', 'Auto'))
+		else:
+			self.instrum.scale = 'Auto'
 
 		
 	def setCollect(self, state, clearOnStart = False):
-		
-		if(state and clearOnStart):
-			self.ydata = []
+		with self._data_lock:
+			if self.collecting != state or (state and clearOnStart):
+				self._series_version += 1
+			if state and clearOnStart:
+				self.ydata = []
+			self.collecting = state
 		self.startButt.setText("Pause" if state else "Cont")
-		self.collecting = state
 
 
 	def resetSeries(self):
 		if not self.collecting:
 			self.startButt.setText("Start")
-		self.ydata = []
+		with self._data_lock:
+			self._series_version += 1
+			self.ydata = []
 	
 	def getData(self,meanDevOnly = True):
+		with self._data_lock:
+			samples = self.ydata.copy()
 		if meanDevOnly:
-			self.dataQ.put((np.mean(self.ydata),np.var(self.ydata)))
+			self.dataQ.put((np.mean(samples), np.var(samples)) if samples else (np.nan, np.nan))
 		else:
-			self.dataQ.put(self.ydata)
-		return self.ydata
+			self.dataQ.put(samples.copy())
+		return samples
 
 		
 	def setExternal(self, state):
 		#stop collecting (thread remains working)  
-		self.collecting = False
+		self.setCollect(False)
 		self.resetSeries()
 		super().setExternal(state)
+
+	def closeEvent(self, event):
+		if self.use_power_worker:
+			self._closing = True
+			self._stop_worker.set()
+			if self._worker.is_alive():
+				event.ignore()
+				return
+			self.timer.stop()
+		super().closeEvent(event)
+
+	def showEvent(self, event):
+		if self.use_power_worker and self._closing and not self.timer.isActive():
+			self._start_worker()
+			self.timer.start()
+		super().showEvent(event)
 
 	def getStatus(self):
 		#returns the status of the instrument, if it has one
 		super().getStatus()
+		if self.use_power_worker:
+			with self._data_lock:
+				power, settings, samples = self._latest_power, self._settings, self.ydata.copy()
+			wavelength, attenuator, scale = settings or (None, None, None)
+			self.statusDict['Powermeter'] = {
+				'Current reading': "{:.2f} uW".format(power) if power is not None else 'Unavailable',
+				'Wavelength': "{:.1f}".format(wavelength) if wavelength is not None else 'Unavailable',
+				'Attenuator': attenuator if attenuator is not None else 'Unavailable',
+				'Scale': "{},{}".format(scale[0], 'Auto' if scale[1] else 'Fixed')
+					if isinstance(scale, tuple) else 'Unavailable',
+				'Number of readings': len(samples),
+				'Mean': "{:.2f}".format(np.mean(samples)) if samples else '0',
+				'Stdev': "{:.2f}".format(np.std(samples)) if samples else '0',
+			}
+			return self.statusDict
 		self.statusDict['Powermeter']= {'Current reading':"{:.2f} uW".format(self.instrum.power*1e6), 
 								  'Wavelength': "{:.1f}".format(self.instrum.wl),
 								  'Attenuator': self.instrum.attenuator,
