@@ -66,17 +66,33 @@
      <string>N/C</string>
     </property>
    </widget>
-   <widget class="QPushButton" name="aScaleChk">
+   <widget class="QLabel" name="scaleLabel">
     <property name="geometry">
      <rect>
-      <x>290</x>
+      <x>245</x>
       <y>10</y>
-      <width>82</width>
+      <width>45</width>
       <height>23</height>
      </rect>
     </property>
     <property name="text">
-     <string>Autoscale</string>
+     <string>&amp;Range:</string>
+    </property>
+    <property name="buddy">
+     <cstring>scaleCombo</cstring>
+    </property>
+   </widget>
+   <widget class="QComboBox" name="scaleCombo">
+    <property name="geometry">
+     <rect>
+      <x>290</x>
+      <y>10</y>
+      <width>105</width>
+      <height>23</height>
+     </rect>
+    </property>
+    <property name="accessibleName">
+     <string>Range</string>
     </property>
    </widget>
    <widget class="QCheckBox" name="attnChk">

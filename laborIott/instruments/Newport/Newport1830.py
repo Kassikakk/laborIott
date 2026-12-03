@@ -5,6 +5,7 @@ from time import monotonic, sleep
 
 
 class Newport1830(Instrument):
+	scale_options = ("Auto", "R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8")
 	READ_DONE = 0x80
 	POWER_POLL_INTERVAL = 0.010
 	POWER_READY_TIMEOUT = 0.300
@@ -47,12 +48,15 @@ class Newport1830(Instrument):
 		self.interact("newp_usb_uninit_system()")
 		
 		
-	def _query_ascii(self, command):
+	def _send_ascii(self, command):
 		wire = command + b"\n"
 		sent = self.interact(
 			f"newp_usb_send_ascii({self.devID}, c_char_p({wire!r}), c_ulong({len(wire)}))"
 		)
-		if not sent or sent[0] < 0:
+		return bool(sent) and sent[0] >= 0
+
+	def _query_ascii(self, command):
+		if not self._send_ascii(command):
 			return b""
 
 		reply = self.interact(
@@ -133,25 +137,20 @@ class Newport1830(Instrument):
 			
 	@property
 	def scale(self):
-		if self.devID is not None:
-			self.interact("newp_usb_send_ascii(%d, c_char_p(b'PM:AUTO?'), c_ulong(8))" % self.devID)
-			auto = self.interact("newp_usb_get_ascii(%d, byref(c_char*%d), %d, byref(c_ulong))" % (self.devID, self.buflen, self.buflen), [0,[b"0\n"]])[1]
-			auto = b"".join(auto)
-			self.interact("newp_usb_send_ascii(%d, c_char_p(b'PM:RANGE?'), c_ulong(9))" % self.devID)
-			rng = self.interact("newp_usb_get_ascii(%d, byref(c_char*%d), %d, byref(c_ulong))" % (self.devID, self.buflen, self.buflen), [0,[b"0\n"]])[1]
-			rng = b"".join(rng)
-			try:
-				
-				return (int(rng[:rng.find(b'\n')]),auto==b"1\n")
-			except ValueError:
-				return 0
-		else:
-			return 0
+		if not self.connected or self.devID is None:
+			return None
+		auto = self._query_ascii(b"PM:AUTO?")
+		try:
+			range_number = int(self._query_ascii(b"R?"))
+		except ValueError:
+			return None
+		if auto in (b"0", b"1") and 1 <= range_number <= 8:
+			return (f"R{range_number}", auto == b"1")
+		return None
 
 	
 	@scale.setter
 	def scale(self, value):
-		#assume string value -  accepts 'Auto' for now
-		if (value == 'Auto' and self.devID is not None):
-			self.interact("newp_usb_send_ascii(%d, c_char_p(b'PM:AUTO 1'), c_ulong(9))" % self.devID)
+		if self.connected and self.devID is not None and value in (*self.scale_options, "R0"):
+			self._send_ascii(b"R0" if value == "Auto" else value.encode("ascii"))
 

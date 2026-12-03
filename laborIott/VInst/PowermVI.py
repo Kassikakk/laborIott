@@ -38,20 +38,25 @@ class Powerm_VI(VInst):
 		self._displayed_settings = None
 		self._displayed_series = None
 		self._closing = False
+		self.scaleCombo.addItems(getattr(instrument, "scale_options", ("Auto",)))
+		self.scaleCombo.setPlaceholderText("Unknown")
+		self.scaleCombo.setCurrentIndex(-1)
 
 		if not self.use_power_worker:
 			self.pwrWlEdit.setText("{:.1f}".format(self.instrum.wl))
 			self.attnChk.setChecked(self.instrum.attenuator)
+			self._refresh_scale()
 				
 		#external stuff
-		self.dsbl += [self.pwrWlButt, self.startButt, self.resetButt, self.attnChk]
+		self.dsbl += [self.pwrWlButt, self.startButt, self.resetButt, self.attnChk,
+					  self.scaleCombo]
 
 		#connects
 		self.pwrWlButt.clicked.connect(lambda: self.setPwrWL(self.pwrWlEdit.text()))
 		self.startButt.clicked.connect(lambda: self.setCollect(not self.collecting))
 		self.resetButt.clicked.connect(self.resetSeries)
 		self.attnChk.toggled.connect(self.attnChange)
-		self.aScaleChk.clicked.connect(self.aScaleChange)
+		self.scaleCombo.textActivated.connect(self.setScale)
 
 		if self.use_power_worker:
 			self._worker_name = f"{refname} acquisition"
@@ -147,6 +152,7 @@ class Powerm_VI(VInst):
 			self._queue_command(partial(self._set_meter_connection, self.connButt.isChecked()))
 		else:
 			super().onReconnect()
+			self._refresh_scale()
 
 	def onTimer(self):
 		if self.use_power_worker:
@@ -163,6 +169,7 @@ class Powerm_VI(VInst):
 			self.pwrLabel.setText("{:.2f} uW".format(power) if power is not None else "—")
 			if settings is not self._displayed_settings:
 				self._displayed_settings = settings
+				self._display_scale(settings[2] if settings is not None else None)
 				if settings is not None:
 					wavelength, attenuator, _ = settings
 					self.pwrWlEdit.setText("{:.1f}".format(wavelength))
@@ -210,11 +217,27 @@ class Powerm_VI(VInst):
 			self.instrum.attenuator = value
 
 		
-	def aScaleChange(self):
-		if self.use_power_worker:
-			self._queue_command(partial(self._set_meter_attribute, 'scale', 'Auto'))
+	def _display_scale(self, scale):
+		if scale is None:
+			self.scaleCombo.setCurrentIndex(-1)
 		else:
-			self.instrum.scale = 'Auto'
+			self.scaleCombo.setCurrentIndex(self.scaleCombo.findText("Auto" if scale[1] else scale[0]))
+
+	def _refresh_scale(self):
+		self._display_scale(self.instrum.scale if self.instrum.connected else None)
+
+	def setScale(self, value):
+		if self.instrum is None or not self.instrum.connected:
+			self._display_scale(None)
+			return
+		if self.use_power_worker:
+			self._queue_command(partial(self._set_meter_attribute, 'scale', value))
+		else:
+			self.instrum.scale = value
+			self._refresh_scale()
+
+	def aScaleChange(self):
+		self.setScale("Auto")
 
 		
 	def setCollect(self, state, clearOnStart = False):
@@ -284,12 +307,14 @@ class Powerm_VI(VInst):
 				'Stdev': "{:.2f}".format(np.std(samples)) if samples else '0',
 			}
 			return self.statusDict
-		self.statusDict['Powermeter']= {'Current reading':"{:.2f} uW".format(self.instrum.power*1e6), 
+		power = self.instrum.power
+		scale = self.instrum.scale if self.instrum.connected else None
+		self.statusDict['Powermeter']= {'Current reading':"{:.2f} uW".format(power*1e6),
 								  'Wavelength': "{:.1f}".format(self.instrum.wl),
 								  'Attenuator': self.instrum.attenuator,
-								  'Scale': "{},{}".format(self.instrum.scale[0], 'Auto' if self.instrum.scale[1] else 'Fixed'),
+								  'Scale': "{},{}".format(scale[0], 'Auto' if scale[1] else 'Fixed')
+									if scale is not None else 'Unavailable',
 								  'Number of readings': len(self.ydata),
 								  'Mean': "{:.2f}".format(np.mean(self.ydata)) if len(self.ydata) else '0',	
 								  'Stdev': "{:.2f}".format(np.var(self.ydata)) if len(self.ydata) else '0'}
-		#scale should somehow be added, but it is not clear how to do it
 		return self.statusDict

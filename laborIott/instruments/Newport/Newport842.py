@@ -1,3 +1,5 @@
+import re
+
 from laborIott.instruments.instrument import Instrument
 
 
@@ -9,6 +11,7 @@ class Newport842(Instrument):
 	pwr_scales = ["opt","1pW", "3pW", "10pW", "30pW", "100pW", "300pW", "1nW", "3nW", "10nW", "30nW", "100nW",
 			    "300nW", "1uW", "3uW", "10uW", "30uW", "100uW", "300uW", "1mW", "3mW", "10mW", "30mW", "100mW", 
 				"300mW", "1W", "3W", "10W", "30W", "100W", "300W"]
+	scale_options = ("Auto", *pwr_scales[1:])
 
 	def __init__(self, adapter):
 		self.wlval = 800
@@ -96,22 +99,22 @@ class Newport842(Instrument):
 			
 	@property
 	def scale(self):
-		#ok let's use *sta here for now
-		sta = self.interact(["*sta\n", 3],[""])
-		#print(sta)
-		#return(0,True)
-		scalenum = int(self.parsestats(sta[0],("Current Scale", '\t')))
-		
-		return (self.pwr_scales[scalenum],self.parsestats(sta[2],("AutoScale", "\r"))=='On')
+		status = "\n".join(self.interact(["*sta\n", 3], []))
+		scale = re.search(r"Current Scale:\s*(\d+)\b", status, re.IGNORECASE)
+		auto = re.search(r"AutoScale:\s*(On|Off)\b", status, re.IGNORECASE)
+		if scale is None or auto is None:
+			return None
+		index = int(scale[1])
+		if index >= len(self.pwr_scales):
+			return None
+		return (self.pwr_scales[index], auto[1].lower() == "on")
 	
 	@scale.setter
 	def scale(self, value):
-		#assume string value -  accepts 'Auto' and scale strings
-		
-		ret = self.interact(["*ssa {}\n".format(value),1], [""])[0]
-		#print("*ssa {}\n".format(value), ret)
-		#if ret == "ACK\r\n":
-		#	pass
+		if value in self.scale_options:
+			# The label is a power value; SSA expects the identifier without W.
+			identifier = value if value == "Auto" else value[:-1]
+			self.interact([f"*ssa {identifier}\n", 1])
 
 	@property
 	def headtype(self):
