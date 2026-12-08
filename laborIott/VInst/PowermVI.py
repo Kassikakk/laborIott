@@ -291,7 +291,7 @@ class Powerm_VI(VInst):
 	@staticmethod
 	def _state_label(enabled):
 		if enabled is None:
-			return "Unknown"
+			return "?"
 		return "On" if enabled else "Off"
 
 	def setZero(self, enabled):
