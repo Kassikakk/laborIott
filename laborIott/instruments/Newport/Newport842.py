@@ -15,7 +15,6 @@ class Newport842(Instrument):
 
 	def __init__(self, adapter):
 		self.wlval = 800
-		self.attstate = True
 		self.minwl = 400
 		self.maxwl = 1100
 
@@ -25,6 +24,8 @@ class Newport842(Instrument):
 		
 
 	def connect(self):
+		self._zero_enabled = None
+		self._zero_offset_active = False
 		if not super().connect():
 			return False
 		#get some initial data
@@ -37,11 +38,9 @@ class Newport842(Instrument):
 			self.wlval = 800
 			
 		try:	
-			self.attstate = self.parsestats(sta[1],("Attenuator", "\r"))=='On'
 			self.minwl = float(self.parsestats(sta[0],("Min Wavelength index", '\t')))
 			self.maxwl = float(self.parsestats(sta[0],("Max Wavelength index", '\t')))
 		except ValueError:
-			self.attstate = True
 			self.minwl = 400
 			self.maxwl = 1100
 		return True
@@ -87,27 +86,46 @@ class Newport842(Instrument):
 			
 	@property
 	def attenuator(self):
-		return self.attstate
+		attenuator, _, _ = self.read_controls()
+		return attenuator
 	
 	@attenuator.setter
 	def attenuator(self, value):
-		#assume int value, other formats possible
-		ivalue = 1 if value else 0
-		ret = self.interact(["*atu {}\n".format(ivalue), 1],[""])[0]
-		self.attstate = value
-		#if ret != "ACK\r\n": #seems like it doesn't always get ACK
+		if self.connected:
+			self.interact([f"*atu {int(bool(value))}\n", 1])
 			
 	@property
 	def scale(self):
+		_, scale, _ = self.read_controls()
+		return scale
+
+	def read_controls(self):
+		"""Read attenuator, scale, and zero information in one status exchange."""
+		if not self.connected:
+			return None, None, None
 		status = "\n".join(self.interact(["*sta\n", 3], []))
-		scale = re.search(r"Current Scale:\s*(\d+)\b", status, re.IGNORECASE)
+		attenuator = re.search(r"\bAttenuator:[ \t]*(On|Off)\b", status, re.IGNORECASE)
+		index = re.search(r"\bCurrent Scale:[ \t]*(\d+)\b", status, re.IGNORECASE)
 		auto = re.search(r"AutoScale:\s*(On|Off)\b", status, re.IGNORECASE)
-		if scale is None or auto is None:
-			return None
-		index = int(scale[1])
-		if index >= len(self.pwr_scales):
-			return None
-		return (self.pwr_scales[index], auto[1].lower() == "on")
+		scale = None
+		if index is not None and auto is not None and int(index[1]) < len(self.pwr_scales):
+			scale = (self.pwr_scales[int(index[1])], auto[1].lower() == "on")
+
+		offset = re.search(r"\bZero Offset:[ \t]*([^\s]+)", status, re.IGNORECASE)
+		if offset is not None:
+			try:
+				value = float(offset[1])
+			except ValueError:
+				pass
+			else:
+				if value != 0:
+					self._zero_enabled = True
+				elif self._zero_offset_active:
+					# A zero-valued offset alone does not identify the mode.
+					self._zero_enabled = None
+				self._zero_offset_active = value != 0
+		attenuator_enabled = attenuator[1].lower() == "on" if attenuator is not None else None
+		return attenuator_enabled, scale, self.zero
 	
 	@scale.setter
 	def scale(self, value):
@@ -115,6 +133,22 @@ class Newport842(Instrument):
 			# The label is a power value; SSA expects the identifier without W.
 			identifier = value if value == "Auto" else value[:-1]
 			self.interact([f"*ssa {identifier}\n", 1])
+
+	@property
+	def zero(self):
+		"""Return the last acknowledged zero state on this connection, if known."""
+		return self._zero_enabled if self.connected else None
+
+	@zero.setter
+	def zero(self, enabled):
+		if self.connected:
+			# STA reports an offset value, which cannot distinguish an enabled
+			# zero-valued correction from a disabled correction.
+			self._zero_enabled = None
+			self._zero_offset_active = False
+			replies = self.interact([f"*eoa {int(bool(enabled))}\n", 1], [])
+			if any(reply.strip().upper() == "ACK" for reply in replies):
+				self._zero_enabled = bool(enabled)
 
 	@property
 	def headtype(self):

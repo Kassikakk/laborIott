@@ -23,6 +23,7 @@ class Newport1830_VI(Powerm_VI):
 	'''
 
 	use_power_worker = True
+	attenuator_read_only = True
 
 	def __init__(self):
 		

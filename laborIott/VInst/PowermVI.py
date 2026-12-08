@@ -3,6 +3,7 @@ import os
 from functools import partial
 from queue import Empty, Queue
 from threading import Event, Lock, Thread
+from time import monotonic
 
 import numpy as np
 from PyQt5.QtCore import QCoreApplication
@@ -21,6 +22,8 @@ def localPath(filename):
 class Powerm_VI(VInst):
 
 	use_power_worker = False
+	attenuator_read_only = False
+	controls_poll_interval = 2.0
 
 	def __init__(self, refname, instrument, adapter):
 
@@ -44,19 +47,24 @@ class Powerm_VI(VInst):
 
 		if not self.use_power_worker:
 			self.pwrWlEdit.setText("{:.1f}".format(self.instrum.wl))
-			self.attnChk.setChecked(self.instrum.attenuator)
-			self._refresh_scale()
+			self._refresh_controls()
 				
 		#external stuff
-		self.dsbl += [self.pwrWlButt, self.startButt, self.resetButt, self.attnChk,
-					  self.scaleCombo]
+		self.dsbl += [self.pwrWlButt, self.startButt, self.resetButt,
+					  self.scaleCombo, self.zeroButt]
+		if self.attenuator_read_only:
+			self.attnChk.setEnabled(False)
+			self.attnChk.setToolTip("Change the attenuator on the meter. This button shows its state.")
+		else:
+			self.dsbl.append(self.attnChk)
 
 		#connects
 		self.pwrWlButt.clicked.connect(lambda: self.setPwrWL(self.pwrWlEdit.text()))
 		self.startButt.clicked.connect(lambda: self.setCollect(not self.collecting))
 		self.resetButt.clicked.connect(self.resetSeries)
-		self.attnChk.toggled.connect(self.attnChange)
+		self.attnChk.clicked.connect(self.attnChange)
 		self.scaleCombo.textActivated.connect(self.setScale)
+		self.zeroButt.clicked.connect(self.setZero)
 
 		if self.use_power_worker:
 			self._worker_name = f"{refname} acquisition"
@@ -85,21 +93,47 @@ class Powerm_VI(VInst):
 		settings = None
 		try:
 			if meter.connected:
-				settings = (meter.wl, meter.attenuator, meter.scale)
+				settings = (meter.wl, *self._read_controls())
 		except Exception:
 			logger.exception("Power meter settings read failed")
 		with self._data_lock:
 			self._settings = settings
+
+	def _read_controls(self):
+		meter = self.instrum
+		if not meter.connected:
+			return None, None, None
+		if hasattr(meter, "read_controls"):
+			return meter.read_controls()
+		return meter.attenuator, meter.scale, meter.zero
+
+	def _poll_attenuator(self):
+		meter = self.instrum
+		try:
+			attenuator = meter.attenuator if meter.connected else None
+		except Exception:
+			logger.exception("Power meter attenuator read failed")
+			attenuator = None
+		with self._data_lock:
+			if not meter.connected:
+				self._settings = None
+			elif self._settings is not None:
+				wavelength, _, scale, zero = self._settings
+				self._settings = (wavelength, attenuator, scale, zero)
 
 	def _run_worker(self):
 		try:
 			instrument, adapter = self._connection
 			self.instrum = instrument(adapter)
 			self._read_settings()
+			next_check = monotonic() + self.controls_poll_interval
 			while not self._stop_worker.is_set():
 				try:
 					command = self._commands.get_nowait()
 				except Empty:
+					if self.attenuator_read_only and monotonic() >= next_check:
+						self._poll_attenuator()
+						next_check = monotonic() + self.controls_poll_interval
 					self._acquire()
 				else:
 					try:
@@ -152,7 +186,7 @@ class Powerm_VI(VInst):
 			self._queue_command(partial(self._set_meter_connection, self.connButt.isChecked()))
 		else:
 			super().onReconnect()
-			self._refresh_scale()
+			self._refresh_controls()
 
 	def onTimer(self):
 		if self.use_power_worker:
@@ -168,20 +202,20 @@ class Powerm_VI(VInst):
 				samples = self.ydata.copy() if series != self._displayed_series else None
 			self.pwrLabel.setText("{:.2f} uW".format(power) if power is not None else "—")
 			if settings is not self._displayed_settings:
+				previous = self._displayed_settings
 				self._displayed_settings = settings
-				self._display_scale(settings[2] if settings is not None else None)
-				if settings is not None:
-					wavelength, attenuator, _ = settings
+				wavelength, attenuator, scale, zero = settings or (None, None, None, None)
+				self._display_controls(attenuator, scale, zero)
+				if wavelength is not None and (previous is None or wavelength != previous[0]):
 					self.pwrWlEdit.setText("{:.1f}".format(wavelength))
-					blocked = self.attnChk.blockSignals(True)
-					self.attnChk.setChecked(bool(attenuator))
-					self.attnChk.blockSignals(blocked)
 			if samples is not None:
 				self._display_statistics(samples)
 				self._displayed_series = series
 			return
 
 		super().onTimer()
+		if monotonic() >= self._next_controls_check:
+			self._refresh_controls()
 		value = self.instrum.power
 		if type(value) is float:
 			valuW = value*1e6 #measure in uW
@@ -210,11 +244,15 @@ class Powerm_VI(VInst):
 
 		
 	def attnChange(self):
+		if self.attenuator_read_only or self.instrum is None:
+			return
 		value = self.attnChk.isChecked()
 		if self.use_power_worker:
 			self._queue_command(partial(self._set_meter_attribute, 'attenuator', value))
 		else:
-			self.instrum.attenuator = value
+			if self.instrum.connected:
+				self.instrum.attenuator = value
+			self._refresh_controls()
 
 		
 	def _display_scale(self, scale):
@@ -223,8 +261,15 @@ class Powerm_VI(VInst):
 		else:
 			self.scaleCombo.setCurrentIndex(self.scaleCombo.findText("Auto" if scale[1] else scale[0]))
 
-	def _refresh_scale(self):
-		self._display_scale(self.instrum.scale if self.instrum.connected else None)
+	def _display_controls(self, attenuator, scale, zero):
+		self.attnChk.setChecked(attenuator is True)
+		self.attnChk.setText(f"Attn: {self._state_label(attenuator)}")
+		self._display_scale(scale)
+		self._display_zero(zero)
+
+	def _refresh_controls(self):
+		self._display_controls(*self._read_controls())
+		self._next_controls_check = monotonic() + self.controls_poll_interval
 
 	def setScale(self, value):
 		if self.instrum is None or not self.instrum.connected:
@@ -234,10 +279,29 @@ class Powerm_VI(VInst):
 			self._queue_command(partial(self._set_meter_attribute, 'scale', value))
 		else:
 			self.instrum.scale = value
-			self._refresh_scale()
+			self._refresh_controls()
 
 	def aScaleChange(self):
 		self.setScale("Auto")
+
+	def _display_zero(self, enabled):
+		self.zeroButt.setChecked(enabled is True)
+		self.zeroButt.setText(f"Zero: {self._state_label(enabled)}")
+
+	@staticmethod
+	def _state_label(enabled):
+		if enabled is None:
+			return "Unknown"
+		return "On" if enabled else "Off"
+
+	def setZero(self, enabled):
+		if self.instrum is None or not self.instrum.connected:
+			self._display_zero(None)
+		elif self.use_power_worker:
+			self._queue_command(partial(self._set_meter_attribute, 'zero', enabled))
+		else:
+			self.instrum.zero = enabled
+			self._refresh_controls()
 
 		
 	def setCollect(self, state, clearOnStart = False):
@@ -295,11 +359,12 @@ class Powerm_VI(VInst):
 		if self.use_power_worker:
 			with self._data_lock:
 				power, settings, samples = self._latest_power, self._settings, self.ydata.copy()
-			wavelength, attenuator, scale = settings or (None, None, None)
+			wavelength, attenuator, scale, zero = settings or (None, None, None, None)
 			self.statusDict['Powermeter'] = {
 				'Current reading': "{:.2f} uW".format(power) if power is not None else 'Unavailable',
 				'Wavelength': "{:.1f}".format(wavelength) if wavelength is not None else 'Unavailable',
 				'Attenuator': attenuator if attenuator is not None else 'Unavailable',
+				'Zero': self._state_label(zero),
 				'Scale': "{},{}".format(scale[0], 'Auto' if scale[1] else 'Fixed')
 					if isinstance(scale, tuple) else 'Unavailable',
 				'Number of readings': len(samples),
@@ -308,10 +373,11 @@ class Powerm_VI(VInst):
 			}
 			return self.statusDict
 		power = self.instrum.power
-		scale = self.instrum.scale if self.instrum.connected else None
+		attenuator, scale, zero = self._read_controls()
 		self.statusDict['Powermeter']= {'Current reading':"{:.2f} uW".format(power*1e6),
 								  'Wavelength': "{:.1f}".format(self.instrum.wl),
-								  'Attenuator': self.instrum.attenuator,
+								  'Attenuator': attenuator if attenuator is not None else 'Unavailable',
+								  'Zero': self._state_label(zero),
 								  'Scale': "{},{}".format(scale[0], 'Auto' if scale[1] else 'Fixed')
 									if scale is not None else 'Unavailable',
 								  'Number of readings': len(self.ydata),

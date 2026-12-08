@@ -118,16 +118,9 @@ class Newport1830(Instrument):
 			
 	@property
 	def attenuator(self):
-		if self.devID is not None:
-			self.interact("newp_usb_send_ascii(%d, c_char_p(b'PM:ATT?'), c_ulong(7))" % self.devID)
-			wlr = self.interact("newp_usb_get_ascii({}, byref(c_char*{}), {}, byref(c_ulong))".format(self.devID, self.buflen, self.buflen, [0,[b"0\n"]]))[1]
-			wlr = b"".join(wlr)
-			try:
-				return int(wlr[:wlr.find(b'\n')])
-			except ValueError:
-				return 0
-		else:
-			return 0
+		if not self.connected or self.devID is None:
+			return None
+		return {b"0": False, b"1": True}.get(self._query_ascii(b"A?"))
 	
 	@attenuator.setter
 	def attenuator(self, value):
@@ -153,4 +146,16 @@ class Newport1830(Instrument):
 	def scale(self, value):
 		if self.connected and self.devID is not None and value in (*self.scale_options, "R0"):
 			self._send_ascii(b"R0" if value == "Auto" else value.encode("ascii"))
+
+	@property
+	def zero(self):
+		"""Return the meter's zero-correction state, or None if unavailable."""
+		if not self.connected or self.devID is None:
+			return None
+		return {b"0": False, b"1": True}.get(self._query_ascii(b"Z?"))
+
+	@zero.setter
+	def zero(self, enabled):
+		if self.connected and self.devID is not None:
+			self._send_ascii(b"Z1" if enabled else b"Z0")
 

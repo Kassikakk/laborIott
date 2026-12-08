@@ -95,17 +95,39 @@
      <string>Range</string>
     </property>
    </widget>
-   <widget class="QCheckBox" name="attnChk">
+   <widget class="QPushButton" name="zeroButt">
     <property name="geometry">
      <rect>
-      <x>290</x>
+      <x>406</x>
       <y>40</y>
-      <width>82</width>
+      <width>114</width>
       <height>23</height>
      </rect>
     </property>
     <property name="text">
-     <string>Attenuator</string>
+     <string>Zero: Unknown</string>
+    </property>
+    <property name="checkable">
+     <bool>true</bool>
+    </property>
+    <property name="toolTip">
+     <string>Block light and let the reading stabilize before turning zero on. Keep light blocked until the next reading. Turn zero off to remove the correction.</string>
+    </property>
+   </widget>
+   <widget class="QPushButton" name="attnChk">
+    <property name="geometry">
+     <rect>
+      <x>290</x>
+      <y>40</y>
+      <width>110</width>
+      <height>23</height>
+     </rect>
+    </property>
+    <property name="text">
+     <string>Attn: Unknown</string>
+    </property>
+    <property name="checkable">
+     <bool>true</bool>
     </property>
    </widget>
    <widget class="QLabel" name="label">
